@@ -11,6 +11,7 @@ from fastapi import Request
 from peewee import ModelSelect
 
 from frigate.api.auth import get_allowed_cameras_for_filter, get_current_user
+from frigate.api.media import _recording_at
 from frigate.const import MAX_SEGMENT_DURATION
 from frigate.models import Event, Recordings
 from frigate.test.http_api.base_http_test import AuthTestClient, BaseTestHttp
@@ -2125,6 +2126,79 @@ class TestHttpMedia(BaseTestHttp):
 
         self.assertEqual(absent.status_code, 404)
         self.assertEqual(rounded_miss.status_code, 404)
+
+    def test_snapshot_lookup_window(self):
+        """A time matches only recordings that started at most 10 minutes before."""
+        day = 86400
+        self._insert_recording("older", 1000 - day, 1010 - day)
+        self._insert_recording("longest", 1000, 1000 + MAX_SEGMENT_DURATION)
+        # a gap, then a sub-only recording and one with both streams
+        self._insert_recording("sub_only", 2000, 2010, stream_type="sub")
+        self._insert_recording("main", 3000, 3010)
+        self._insert_recording("sub", 3001, 3011, stream_type="sub")
+        # longer than any real segment: the lower bound must leave it out
+        self._insert_recording("too_long", 5000, 5000 + day)
+        cases = (
+            (1005, "longest", 5),
+            (1000 + MAX_SEGMENT_DURATION, "longest", MAX_SEGMENT_DURATION),
+            (1800, None, None),
+            (2005, "sub_only", 5),
+            (3005, "main", 5),
+            # only the sub stream reaches this time
+            (3010.5, "sub", 9.5),
+            (5000 + MAX_SEGMENT_DURATION + 1, None, None),
+        )
+
+        with (
+            AuthTestClient(self.app) as client,
+            patch(
+                "frigate.api.media.get_image_from_recording", return_value=b"image"
+            ) as image,
+            patch("frigate.api.media.cv2.imdecode", return_value="frame"),
+            patch.object(self.app.frigate_config.plus_api, "upload_image"),
+        ):
+            for frame_time, name, offset in cases:
+                for method, path in (
+                    ("GET", f"/front_door/recordings/{frame_time}/snapshot.jpg"),
+                    ("POST", f"/front_door/plus/{frame_time}"),
+                ):
+                    with self.subTest(method=method, frame_time=frame_time):
+                        image.reset_mock()
+                        response = client.request(method, path)
+                        if name is None:
+                            self.assertEqual(response.status_code, 404)
+                            image.assert_not_called()
+                        else:
+                            self.assertEqual(response.status_code, 200)
+                            self.assertEqual(
+                                image.call_args.args[1:3],
+                                (f"/media/recordings/{name}.mp4", offset),
+                            )
+
+    def test_snapshot_lookup_rounds_up_into_next_recording(self):
+        """The second try finds a recording that starts just after the time."""
+        self._insert_recording("old", 0, 10)
+        self._insert_recording("next", 1000, 1010)
+
+        with (
+            AuthTestClient(self.app) as client,
+            patch(
+                "frigate.api.media.get_image_from_recording", return_value=b"image"
+            ) as image,
+        ):
+            response = client.get("/front_door/recordings/999.5/snapshot.jpg")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(image.call_args.args[1:3], ("/media/recordings/next.mp4", 0))
+
+    def test_snapshot_lookup_does_not_read_older_recordings(self):
+        """SQLite must search by start time, not through the camera's history."""
+        sql, params = _recording_at("front_door", 5000).sql()
+        plan = Recordings._meta.database.execute_sql(
+            f"EXPLAIN QUERY PLAN {sql}", params
+        ).fetchall()
+
+        self.assertIn("start_time>? AND start_time<?", plan[0][-1])
 
     def test_snapshot_lookup_prefers_main_stream(self):
         """Offloading preserves main-stream priority over a newer substream."""

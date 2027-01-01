@@ -21,7 +21,7 @@ import numpy as np
 from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pathvalidate import sanitize_filename
-from peewee import DoesNotExist, fn
+from peewee import DoesNotExist, ModelSelect, fn
 from tzlocal import get_localzone_name
 
 from frigate.api.auth import (
@@ -42,6 +42,7 @@ from frigate.config.camera.snapshots import SnapshotsConfig
 from frigate.const import (
     CACHE_DIR,
     INSTALL_DIR,
+    MAX_SEGMENT_DURATION,
     PREVIEW_FRAME_TYPE,
     STREAM_TYPE_MAIN,
     STREAM_TYPE_SUB,
@@ -323,6 +324,28 @@ async def latest_frame(
         )
 
 
+def _recording_at(camera_name: str, frame_time: float) -> ModelSelect:
+    """Query the recording that covers a time, main stream first.
+
+    The lower bound on start_time keeps SQLite from reading every older
+    recording of the camera. No segment is longer than MAX_SEGMENT_DURATION.
+    """
+    return (
+        Recordings.select(
+            Recordings.path,
+            Recordings.start_time,
+        )
+        .where(
+            (frame_time >= Recordings.start_time)
+            & (frame_time <= Recordings.end_time)
+            & (Recordings.start_time >= frame_time - MAX_SEGMENT_DURATION)
+        )
+        .where(Recordings.camera == camera_name)
+        .order_by(Recordings.stream_type.asc(), Recordings.start_time.desc())
+        .limit(1)
+    )
+
+
 @router.get(
     "/{camera_name}/recordings/{frame_time}/snapshot.{format}",
     dependencies=[Depends(require_camera_access)],
@@ -342,38 +365,14 @@ async def get_snapshot_from_recording(
     recording: Recordings | None = None
 
     try:
-        recording = await asyncio.to_thread(
-            Recordings.select(
-                Recordings.path,
-                Recordings.start_time,
-            )
-            .where(
-                (frame_time >= Recordings.start_time)
-                & (frame_time <= Recordings.end_time)
-            )
-            .where(Recordings.camera == camera_name)
-            .order_by(Recordings.stream_type.asc(), Recordings.start_time.desc())
-            .limit(1)
-            .get
-        )
+        recording = await asyncio.to_thread(_recording_at(camera_name, frame_time).get)
     except DoesNotExist:
         # try again with a rounded frame time as it may be between
         # the rounded segment start time
         frame_time = math.ceil(frame_time)
         try:
             recording = await asyncio.to_thread(
-                Recordings.select(
-                    Recordings.path,
-                    Recordings.start_time,
-                )
-                .where(
-                    (frame_time >= Recordings.start_time)
-                    & (frame_time <= Recordings.end_time)
-                )
-                .where(Recordings.camera == camera_name)
-                .order_by(Recordings.stream_type.asc(), Recordings.start_time.desc())
-                .limit(1)
-                .get
+                _recording_at(camera_name, frame_time).get
             )
         except DoesNotExist:
             pass
@@ -427,18 +426,7 @@ async def submit_recording_snapshot_to_plus(
         )
 
     frame_time = float(frame_time)
-    recording_query = (
-        Recordings.select(
-            Recordings.path,
-            Recordings.start_time,
-        )
-        .where(
-            (frame_time >= Recordings.start_time) & (frame_time <= Recordings.end_time)
-        )
-        .where(Recordings.camera == camera_name)
-        .order_by(Recordings.stream_type.asc(), Recordings.start_time.desc())
-        .limit(1)
-    )
+    recording_query = _recording_at(camera_name, frame_time)
 
     try:
         config: FrigateConfig = request.app.frigate_config

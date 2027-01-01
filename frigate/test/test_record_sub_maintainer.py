@@ -754,3 +754,51 @@ class TestSegmentChainSeeding(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(calls[0].args[3].timestamp(), self.T0 + 10.75, places=3)
         # second segment chains off the first's in-memory end
         self.assertAlmostEqual(calls[1].args[2].timestamp(), self.T0 + 10.75, places=3)
+
+    def _last_end(self, camera: str, stream_type: str) -> float | None:
+        maintainer = _build_chaining_maintainer(self.T0)
+        maintainer.last_segment_end = {}
+        end = maintainer._get_last_segment_end(camera, stream_type)
+        # 0.0 is stored for "none", so the lookup isn't repeated
+        self.assertEqual(
+            maintainer.last_segment_end, {(camera, stream_type): end or 0.0}
+        )
+        return end
+
+    def _insert(self, start: float, end: float, stream_type: str = "main") -> None:
+        Recordings.create(
+            id=f"{stream_type}-{start}",
+            camera="test_cam",
+            path=f"/recordings/{stream_type}-{start}.mp4",
+            start_time=start,
+            end_time=end,
+            duration=end - start,
+            stream_type=stream_type,
+        )
+
+    async def test_seed_without_recordings_is_none(self):
+        self._insert(self.T0 - 10, self.T0)
+
+        self.assertIsNone(self._last_end("other_cam", "main"))
+        self.assertIsNone(self._last_end("test_cam", "sub"))
+
+    async def test_seed_finds_recording_from_hours_ago(self):
+        for hours in (5, 4, 3):
+            start = self.T0 - hours * 3600
+            self._insert(start, start + 10.25)
+
+        self.assertEqual(self._last_end("test_cam", "main"), self.T0 - 3 * 3600 + 10.25)
+
+    async def test_seed_keeps_streams_apart(self):
+        self._insert(self.T0 - 20, self.T0 - 10)
+        self._insert(self.T0 - 10, self.T0, stream_type="sub")
+
+        self.assertEqual(self._last_end("test_cam", "main"), self.T0 - 10)
+        self.assertEqual(self._last_end("test_cam", "sub"), self.T0)
+
+    async def test_seed_uses_the_newest_start_time(self):
+        """Inserted out of order; an older row's late end must not win."""
+        self._insert(self.T0 - 10, self.T0)
+        self._insert(self.T0 - 3600, self.T0 + 3600)
+
+        self.assertEqual(self._last_end("test_cam", "main"), self.T0)
